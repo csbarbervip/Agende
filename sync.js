@@ -1,4 +1,5 @@
-// sync.js (versão 3) - horários bloqueados + agendamentos + cadastro e carimbos dos clientes (Supabase)
+// sync.js (versão 4) - horários bloqueados + agendamentos + cadastro e carimbos (Supabase)
+// + aba "Clientes" no painel admin: alertas de 15 e 30 dias e aniversários.
 // Carregue DEPOIS do script principal do index.html.
 
 const SB_URL = 'https://aykqgrmllckigcmophre.supabase.co'; // Project URL
@@ -18,16 +19,19 @@ const call = (fn, body) =>
 
 // ---------- PIN do administrador (o mesmo definido no Supabase) ----------
 let askedPin = false;
+let pinSessao = null; // guarda o PIN só na memória enquanto o app está aberto
 function getPin(force) {
-  let pin = localStorage.getItem('cs_srvpin');
+  let pin = localStorage.getItem('cs_srvpin') || pinSessao;
   if (!pin && (force || !askedPin)) {
     askedPin = true;
     pin = prompt('PIN do administrador (o mesmo que você definiu no Supabase):');
+    if (pin) pinSessao = pin;
   }
   return pin || null;
 }
 function pinErrado() {
   localStorage.removeItem('cs_srvpin');
+  pinSessao = null;
   askedPin = false;
   alert('PIN do administrador incorreto.');
 }
@@ -42,7 +46,7 @@ const toApp = r => ({
 // só redesenha quando a tela mostra dados (não apaga formulários)
 const telaComDados = () =>
   (S.tab === 'book' && S.step === 'time') || S.tab === 'pts' ||
-  (S.tab === 'adm' && (S.at === 'bloq' || S.at === 'hoje'));
+  (S.tab === 'adm' && (S.at === 'bloq' || S.at === 'hoje' || S.at === 'cli'));
 
 // ---------- carregar bloqueios ----------
 async function loadBlocked() {
@@ -72,10 +76,10 @@ async function loadAppts() {
   try {
     let novos;
     if (S.adm) {
-      // administrador: vê todos os agendamentos
+      // administrador: vê todos os agendamentos (último ano, para calcular 15/30 dias)
       const pin = getPin(false);
       if (!pin) return false;
-      const d = new Date(); d.setDate(d.getDate() - 60);
+      const d = new Date(); d.setDate(d.getDate() - 400);
       const r = await call('admin_get_appts', { p_pin: pin, p_from: iso(d) });
       if (!r.ok) {
         const t = await r.text();
@@ -108,9 +112,28 @@ async function loadAppts() {
   } catch (e) { return false; }
 }
 
+// ---------- ADMIN: lista de clientes (nome, WhatsApp, nascimento) ----------
+// Precisa da função admin_get_clients no Supabase. Se ainda não existir,
+// o app segue normal e só não mostra os aniversários.
+let clientesSrv = [];
+async function loadClientes() {
+  if (!S.adm) return false;
+  const pin = getPin(false);
+  if (!pin) return false;
+  try {
+    const r = await call('admin_get_clients', { p_pin: pin });
+    if (!r.ok) return false;
+    const rows = await r.json();
+    const novos = Array.isArray(rows) ? rows : [];
+    const mudou = JSON.stringify(novos) !== JSON.stringify(clientesSrv);
+    clientesSrv = novos;
+    return mudou;
+  } catch (e) { return false; }
+}
+
 async function loadAll() {
-  const [a, b] = await Promise.all([loadBlocked(), loadAppts()]);
-  if ((a || b) && telaComDados()) render();
+  const [a, b, c] = await Promise.all([loadBlocked(), loadAppts(), loadClientes()]);
+  if ((a || b || c) && telaComDados()) render();
 }
 
 // ---------- ADMIN: bloquear / liberar horário ----------
@@ -278,6 +301,138 @@ async function refreshStamps() {
     }
   } catch (e) {}
 }
+
+// =====================================================================
+// PAINEL ADMIN: alertas de 15/30 dias e aniversários (aba "Clientes")
+// =====================================================================
+const APP_LINK = 'https://csbarbervip.github.io/Agende/';
+const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g,
+  m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m]));
+const dmy = k => { const p = String(k).slice(0, 10).split('-'); return p[2] + '/' + p[1]; };
+const dia0 = k => { const p = String(k).slice(0, 10).split('-').map(Number); return new Date(p[0], p[1] - 1, p[2]); };
+function diasDesde(k) {
+  const h = new Date(); h.setHours(0, 0, 0, 0);
+  return Math.round((h - dia0(k)) / 864e5);
+}
+function diasParaAniv(birth) {
+  if (!birth) return null;
+  const p = String(birth).slice(0, 10).split('-').map(Number);
+  if (!p[1] || !p[2]) return null;
+  const h = new Date(); h.setHours(0, 0, 0, 0);
+  let n = new Date(h.getFullYear(), p[1] - 1, p[2]);
+  if (n < h) n = new Date(h.getFullYear() + 1, p[1] - 1, p[2]);
+  return Math.round((n - h) / 864e5);
+}
+
+// junta agendamentos + cadastro (servidor) em uma lista de clientes
+function resumoClientes() {
+  const hoje = iso(new Date());
+  const mapa = {};
+  const pega = (wa, nome) => mapa[wa] || (mapa[wa] = { wa: wa, name: nome || '', last: null, next: null, birth: null });
+  appts.forEach(a => {
+    if (a.ghost || !a.wa) return;
+    const c = pega(a.wa, a.name);
+    if (a.name) c.name = a.name;
+    // "último corte" = último agendamento de corte marcado como Concluído
+    if (a.status === 'concluido' && a.cut && (!c.last || a.date > c.last)) c.last = a.date;
+    if (a.status === 'agendado' && a.date >= hoje && (!c.next || a.date < c.next)) c.next = a.date;
+  });
+  clientesSrv.forEach(s => {
+    if (!s.wa) return;
+    const c = pega(s.wa, s.name);
+    if (s.name) c.name = s.name;
+    c.birth = s.birth || null;
+  });
+  return Object.values(mapa).map(c => { c.dias = c.last ? diasDesde(c.last) : null; return c; });
+}
+
+const g15 = l => l.filter(c => c.last && c.dias >= 15 && c.dias < 30 && !c.next).sort((a, b) => b.dias - a.dias);
+const g30 = l => l.filter(c => c.last && c.dias >= 30 && !c.next).sort((a, b) => b.dias - a.dias);
+
+function bannerAlertas() {
+  const l = resumoClientes();
+  const n15 = g15(l).length, n30 = g30(l).length;
+  const an = l.filter(c => diasParaAniv(c.birth) === 0).length;
+  if (!n15 && !n30 && !an) return '';
+  const linhas = [];
+  if (an) linhas.push('🎂 ' + an + (an > 1 ? ' aniversariantes hoje' : ' aniversariante hoje'));
+  if (n30) linhas.push('⚠️ ' + n30 + (n30 > 1 ? ' clientes sem cortar há 30+ dias' : ' cliente sem cortar há 30+ dias'));
+  if (n15) linhas.push('🔔 ' + n15 + (n15 > 1 ? ' clientes passaram de 15 dias' : ' cliente passou de 15 dias'));
+  return '<div class="gift" style="border-color:var(--red);color:var(--red);background:#2a1512;cursor:pointer;text-align:left;line-height:1.7" onclick="S.at=\'cli\';render()">' +
+    linhas.join('<br>') + '<div class="mut" style="margin-top:4px">Toque para ver</div></div>';
+}
+
+function cardCli(c, tag, info, msg) {
+  const link = 'https://wa.me/55' + c.wa + '?text=' + encodeURIComponent(msg);
+  return '<div class="card"><div class="row"><b>' + esc(c.name || 'Cliente') + '</b>' + tag + '</div>' +
+    '<div class="mut">' + info + '</div>' +
+    '<div style="margin-top:10px"><a class="btn sm ghost" target="_blank" rel="noopener" href="' + link + '">WhatsApp</a></div></div>';
+}
+
+function viewClientes() {
+  const l = resumoClientes();
+  const prim = c => esc((c.name || '').split(' ')[0]);
+  const rotulo = (t, n) => '<h3 style="margin:16px 0 8px;font-size:15px">' + t + ' (' + n + ')</h3>';
+  const tagRed = t => '<span class="tag" style="border-color:var(--red);color:var(--red)">' + t + '</span>';
+  const infoCorte = c => 'Último corte: ' + dmy(c.last) + ' · há ' + c.dias + (c.dias === 1 ? ' dia' : ' dias');
+  let h = '';
+
+  const aniv = l.filter(c => { const n = diasParaAniv(c.birth); return n !== null && n <= 7; })
+    .sort((a, b) => diasParaAniv(a.birth) - diasParaAniv(b.birth));
+  if (aniv.length) {
+    h += rotulo('🎂 Aniversários (próximos 7 dias)', aniv.length) + aniv.map(c => {
+      const n = diasParaAniv(c.birth);
+      const quando = n === 0 ? 'Hoje!' : n === 1 ? 'Amanhã' : 'Em ' + n + ' dias';
+      const msg = 'Parabéns, ' + (c.name || '').split(' ')[0] + '! 🎂 Que seu dia seja incrível. Um abraço do Cláudio, da Barbearia VIP!';
+      return cardCli(c, '<span class="tag">' + quando + '</span>', 'Aniversário em ' + dmy(c.birth), msg);
+    }).join('');
+  } else if (!clientesSrv.length) {
+    h += '<div class="mut" style="margin:8px 0">Os aniversários aparecem aqui assim que a lista de clientes for liberada no Supabase.</div>';
+  }
+
+  const a30 = g30(l);
+  if (a30.length) {
+    h += rotulo('⚠️ Sem cortar há 30+ dias', a30.length) + a30.map(c => cardCli(c, tagRed('30+ dias'), infoCorte(c),
+      'Fala, ' + (c.name || '').split(' ')[0] + '! Faz um tempinho que não te vejo por aqui. Bora marcar seu corte? Agende pelo link: ' + APP_LINK)).join('');
+  }
+
+  const a15 = g15(l);
+  if (a15.length) {
+    h += rotulo('🔔 Passaram de 15 dias', a15.length) + a15.map(c => cardCli(c, tagRed('15+ dias'), infoCorte(c),
+      'Fala, ' + (c.name || '').split(' ')[0] + '! Já faz ' + c.dias + ' dias do seu último corte. Bora deixar o visual em dia? Agende pelo link: ' + APP_LINK)).join('');
+  }
+
+  const ok = l.filter(c => c.last && (c.dias < 15 || c.next)).sort((a, b) => a.dias - b.dias);
+  if (ok.length) {
+    h += rotulo('✅ Em dia', ok.length) + ok.map(c =>
+      '<div class="card"><div class="row"><b>' + esc(c.name || 'Cliente') + '</b><span class="mut">há ' + c.dias + (c.dias === 1 ? ' dia' : ' dias') + '</span></div>' +
+      (c.next ? '<div class="mut">Próximo agendamento: ' + dmy(c.next) + '</div>' : '') + '</div>').join('');
+  }
+
+  const sem = l.filter(c => !c.last);
+  if (sem.length) {
+    h += rotulo('Sem corte concluído ainda', sem.length) + sem.map(c =>
+      '<div class="card"><div class="row"><b>' + esc(c.name || 'Cliente') + '</b></div><div class="mut">Nenhum corte marcado como Concluído</div></div>').join('');
+  }
+
+  if (!h) h = '<div class="mut">Ainda não há clientes para mostrar.</div>';
+  return '<p class="mut">O prazo conta a partir do último corte marcado como <b>Concluir</b> na aba Agenda.</p>' + h;
+}
+
+// envolve o painel original: banner de alertas + aba Clientes
+const _admin = admin;
+window.admin = function () {
+  let h = _admin();
+  if (!S.adm) return h;
+  h = h.replace('<div class="tabs">', () => bannerAlertas() + '<div class="tabs">');
+  h = h.replace(/<button class="[^"]*" onclick="S\.at='serv'/, m =>
+    '<button class="' + (S.at === 'cli' ? 'on' : '') + '" onclick="S.at=\'cli\';render()">Clientes</button>' + m);
+  if (S.at === 'cli') {
+    const sair = '<button class="btn ghost" onclick="S.adm=false;render()">Sair do painel</button>';
+    h = h.replace(sair, () => viewClientes() + sair);
+  }
+  return h;
+};
 
 // ---------- carrega assim que o admin entra no painel ----------
 let admCarregado = false;
