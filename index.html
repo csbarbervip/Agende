@@ -76,7 +76,7 @@ const BARBER_WA='5564996266993';
 const SLOTS=[];for(let h=9;h<19;h++){SLOTS.push(String(h).padStart(2,'0')+':00',String(h).padStart(2,'0')+':30')}
 let services=ld('cs_services',[
  {id:'corte',name:'Corte de cabelo',price:35,dur:30,cut:true},
- {id:'barba',name:'Barba',price:30,dur:20,cut:false},
+ {id:'barba',name:'Barba',price:35,dur:20,cut:false},
  {id:'sobr',name:'Sobrancelha',price:10,dur:15,cut:false},
  {id:'combo',name:'Combo completo',price:70,dur:60,cut:true}]);
 let appts=ld('cs_appts',[]),blocked=ld('cs_blocked',{}),client=ld('cs_client',null);
