@@ -1,4 +1,5 @@
-// sync.js (versão 4) - horários bloqueados + agendamentos + cadastro e carimbos (Supabase)
+// sync.js (versão 5) - horários bloqueados + agendamentos + cadastro e carimbos (Supabase)
+// + serviços e preços salvos no Supabase (editar pelo painel admin vale para todos).
 // + aba "Clientes" no painel admin: alertas de 15 e 30 dias e aniversários.
 // Carregue DEPOIS do script principal do index.html.
 
@@ -45,7 +46,7 @@ const toApp = r => ({
 
 // só redesenha quando a tela mostra dados (não apaga formulários)
 const telaComDados = () =>
-  (S.tab === 'book' && S.step === 'time') || S.tab === 'pts' ||
+  (S.tab === 'book' && (S.step === 'time' || S.step === 'svc')) || S.tab === 'pts' ||
   (S.tab === 'adm' && (S.at === 'bloq' || S.at === 'hoje' || S.at === 'cli'));
 
 // ---------- carregar bloqueios ----------
@@ -131,10 +132,69 @@ async function loadClientes() {
   } catch (e) { return false; }
 }
 
-async function loadAll() {
-  const [a, b, c] = await Promise.all([loadBlocked(), loadAppts(), loadClientes()]);
-  if ((a || b || c) && telaComDados()) render();
+// ---------- serviços e preços (vêm do Supabase; se falhar, usa o que está no aparelho) ----------
+async function loadServices() {
+  try {
+    const r = await call('get_services', {});
+    if (!r.ok) return false;
+    const rows = await r.json();
+    if (!Array.isArray(rows) || !rows.length) return false;
+    const novos = rows.map(x => ({ id: x.id, name: x.name, price: Number(x.price), dur: Number(x.dur), cut: !!x.cut }));
+    const mudou = JSON.stringify(novos) !== JSON.stringify(services);
+    services = novos;
+    sv('cs_services', services);
+    return mudou;
+  } catch (e) { return false; }
 }
+
+async function loadAll() {
+  const [a, b, c, d] = await Promise.all([loadBlocked(), loadAppts(), loadClientes(), loadServices()]);
+  if ((a || b || c || d) && telaComDados()) render();
+}
+
+// ---------- ADMIN: salvar serviços/preços no Supabase ----------
+async function salvarServicos(antes) {
+  const pin = getPin(true);
+  const volta = msg => { services = antes; sv('cs_services', services); render(); if (msg) alert(msg); };
+  if (!pin) return volta();
+  try {
+    const r = await call('admin_set_services', { p_pin: pin, p_services: services });
+    if (!r.ok) {
+      const txt = await r.text();
+      if (txt.includes('PIN incorreto')) { pinErrado(); return volta(); }
+      throw new Error('falhou');
+    }
+    localStorage.setItem('cs_srvpin', pin);
+    sv('cs_services', services);
+    render();
+  } catch (e) {
+    volta('Não consegui salvar o serviço. Confira a internet e o PIN.');
+  }
+}
+const copiaServ = () => JSON.parse(JSON.stringify(services));
+
+window.editSvc = async function (id) {
+  const s = services.find(x => x.id === id);
+  if (!s) return;
+  const p = parseFloat($('#ep_' + id).value.replace(',', '.')), d = parseInt($('#ed_' + id).value);
+  if (isNaN(p) || isNaN(d) || p < 0 || d <= 0) return;
+  const antes = copiaServ();
+  s.price = p; s.dur = d;
+  await salvarServicos(antes);
+};
+window.delSvc = async function (id) {
+  if (services.length <= 1 || !confirm('Excluir este serviço?')) return;
+  const antes = copiaServ();
+  services = services.filter(x => x.id !== id);
+  await salvarServicos(antes);
+};
+window.addSvc = async function () {
+  const n = $('#sn').value.trim(), p = parseFloat($('#sp').value.replace(',', '.')), d = parseInt($('#sd').value);
+  if (!n || isNaN(p) || isNaN(d)) return;
+  const antes = copiaServ();
+  services.push({ id: 's' + Date.now(), name: n, price: p, dur: d, cut: $('#sc').checked });
+  await salvarServicos(antes);
+};
 
 // ---------- ADMIN: bloquear / liberar horário ----------
 window.togB = async function (t) {
